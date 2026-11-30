@@ -1255,6 +1255,47 @@
       };
     }
 
+    // Exact geometric hard-stop for Corner R so bosses, counterbores, and gussets can never breach the rounded corner wall
+    function computeMaxFeasibleCornerR(p, mInput) {
+      const m = mInput || computeDerivedMetrics(p);
+      const layout = p.screwLayout || '4_corner';
+      let maxR = Math.min(30.0, Math.min(p.length, p.width) / 2 - 2.5);
+
+      const dInnerWorst = p.wall + Math.max(m.H_bot - p.floor, m.H_top - p.floor) * m.tanDraft;
+      const rFilletBot = Math.max(0.25, Math.min(p.extChamfer, m.H_bot * 0.28));
+      const rFilletTop = Math.max(0.25, Math.min(p.extChamfer, m.H_top * 0.30));
+      const dStrict = Math.max(dInnerWorst, m.draftDeltaBot + rFilletBot, m.draftDeltaTop + rFilletTop);
+      const rBoss = p.bossOD / 2;
+
+      if (layout === '4_corner' || layout === '6_perimeter') {
+        // Keep boss OD + 0.85 mm radial clearance strictly inside the drafted inner corner arc and base fillet
+        const rMaxBoss = (Math.SQRT2 * m.effectiveInset - dStrict - rBoss - 0.85) / (Math.SQRT2 - 1);
+        maxR = Math.min(maxR, rMaxBoss);
+        if (layout === '6_perimeter') {
+          // Ensure straight X-wall retains room for center perimeter boss and cell partition splits
+          const rMaxMid = p.length / 2 - (rBoss * 2.4 + 4.5);
+          maxR = Math.min(maxR, rMaxMid);
+        }
+      } else if (layout === '2_ends') {
+        // Axial end bosses at (L/2 - effectiveInset, 0): ensure rounded corners never pinch boss OD at x = L/2 - inset
+        const minHalfY = rBoss + 0.85;
+        let feasibleR = maxR;
+        while (feasibleR > 3.0) {
+          const rIn = feasibleR - dStrict;
+          const dx = Math.max(0, feasibleR - m.effectiveInset);
+          if (rIn > dx + 0.2) {
+            const yWallAtBoss = (p.width / 2 - feasibleR) + Math.sqrt(rIn * rIn - dx * dx);
+            if (yWallAtBoss >= minHalfY) break;
+          }
+          feasibleR -= 0.5;
+        }
+        maxR = Math.min(maxR, feasibleR);
+      }
+
+      // Quantize down to 0.5 mm slider step and clamp to [3.0, 30.0]
+      return Math.max(3.0, Math.min(30.0, Math.floor(maxR * 2) / 2));
+    }
+
     function evaluateDFMRules(p, m) {
       const rules = [];
       const lipRatio = +(p.lipW / p.wall).toFixed(2);
@@ -1775,17 +1816,29 @@
 
     function generateClamshellCAD(p) {
       const m = computeDerivedMetrics(p);
+      const cornerR = Math.min(p.cornerR, computeMaxFeasibleCornerR(p, m));
       const arcSegs = 16; // Silky-smooth 5.6 deg corner & boss tessellation
       const ports = p.ports || [];
 
-      const cxNom = Math.max(0.2, p.length / 2 - p.cornerR);
-      const cyNom = Math.max(0.2, p.width / 2 - p.cornerR);
+      const cxNom = Math.max(0.2, p.length / 2 - cornerR);
+      const cyNom = Math.max(0.2, p.width / 2 - cornerR);
       const wallSamples = {
         front: getNormalizedStraightWallSamples(cxNom, ports.filter(pt => pt.enabled && pt.wall === 'front')),
         back:  getNormalizedStraightWallSamples(cxNom, ports.filter(pt => pt.enabled && pt.wall === 'back')),
         right: getNormalizedStraightWallSamples(cyNom, ports.filter(pt => pt.enabled && pt.wall === 'right')),
         left:  getNormalizedStraightWallSamples(cyNom, ports.filter(pt => pt.enabled && pt.wall === 'left'))
       };
+
+      // Exact inner-wall coordinate along primary axis given transverse coordinate uTest (handles rounded corners cleanly)
+      function getInnerWallLimitAtCoord(uTest, halfPrimary, halfOther, dWall) {
+        const cPrim  = Math.max(0.2, halfPrimary - cornerR);
+        const cOther = Math.max(0.2, halfOther - cornerR);
+        const rIn = Math.max(0.4, cornerR - dWall);
+        if (uTest <= cOther) return halfPrimary - dWall;
+        const du = uTest - cOther;
+        if (du >= rIn - 0.15) return -1;
+        return cPrim + Math.sqrt(Math.max(0, rIn * rIn - du * du));
+      }
 
       const rBoss = p.bossOD / 2;
       const rCollar = Math.max(m.fSpec.shankDia / 2 + 0.45, rBoss - 0.75);
@@ -1842,9 +1895,9 @@
       const bossCenters = bossSpecs.map(b => [b.bx, b.by]);
 
       function sampleCellLoop(d, z, cellIdx) {
-        if (layout === '6_perimeter') return sampleSixCellLoop3D(p.length, p.width, p.cornerR, d, z, cellIdx, arcSegs, wallSamples, splitIdx);
-        if (layout === '2_ends') return sampleHalfLoop3D(p.length, p.width, p.cornerR, d, z, cellIdx, arcSegs, wallSamples);
-        return sampleQuadrantLoop3D(p.length, p.width, p.cornerR, d, z, cellIdx, arcSegs, wallSamples);
+        if (layout === '6_perimeter') return sampleSixCellLoop3D(p.length, p.width, cornerR, d, z, cellIdx, arcSegs, wallSamples, splitIdx);
+        if (layout === '2_ends') return sampleHalfLoop3D(p.length, p.width, cornerR, d, z, cellIdx, arcSegs, wallSamples);
+        return sampleQuadrantLoop3D(p.length, p.width, cornerR, d, z, cellIdx, arcSegs, wallSamples);
       }
 
       // ======================================================================
@@ -1902,7 +1955,7 @@
           return null;
         } : null;
 
-        return bot.addRing(samplePerimeterLoop2D(p.length, p.width, p.cornerR, st.d, st.z, arcSegs, wallSamples, evalBotPort), st.edge);
+        return bot.addRing(samplePerimeterLoop2D(p.length, p.width, cornerR, st.d, st.z, arcSegs, wallSamples, evalBotPort), st.edge);
       });
 
       for (let i = 0; i < botRings.length - 1; i++) bot.bridgeRings(botRings[i], botRings[i + 1], false);
@@ -1911,17 +1964,21 @@
       const zCboreShelf = Math.min(zBotFloorIn - 0.4, zBotBase + m.fSpec.cboreDepth);
 
       if (bossSpecs.length === 0) {
-        // Screwless Snap-Fit Layout: watertight solid floor + 4 internal snap guide ribs
+        // Screwless Snap-Fit Layout: watertight solid floor + 4 internal snap guide ribs strictly on straight walls
         bot.closeDiskFan(botRings[0], [0, 0, zBotBase], true);
         bot.closeDiskFan(botRings[botRings.length - 1], [0, 0, zBotFloorIn], false);
-        const tabX = Math.max(8, p.length * 0.24);
-        const yIn = p.width / 2 - p.wall - 0.12;
-        for (const sx of [-1, 1]) {
-          for (const sy of [-1, 1]) {
-            bot.addBoxSolid(sx * tabX - 3.2, sy * (yIn - 1.3), zBotFloorIn, sx * tabX + 3.2, sy * yIn, p.lipH * 0.75);
+        if (cxNom >= 4.2) {
+          const tabHalf = Math.min(3.2, Math.max(1.6, (cxNom - 1.4) * 0.35));
+          const tabX = Math.min(Math.max(tabHalf + 1.5, p.length * 0.24), Math.max(tabHalf + 0.8, cxNom - tabHalf - 0.8));
+          const yIn = p.width / 2 - dInnerWallFloor + 0.08;
+          for (const sx of [-1, 1]) {
+            for (const sy of [-1, 1]) {
+              bot.addBoxSolid(sx * tabX - tabHalf, sy * (yIn - 1.3), zBotFloorIn, sx * tabX + tabHalf, sy * yIn, p.lipH * 0.75);
+            }
           }
         }
       } else {
+        const dRibBot = Math.max(p.wall - 0.05, dInnerWallFloor - p.wall * 0.45);
         for (const b of bossSpecs) {
           const { bx, by, sx, sy, cellIdx } = b;
           const qOuterBotPts = sampleCellLoop(dBotBaseChamfer, zBotBase, cellIdx);
@@ -1951,10 +2008,18 @@
           if (p.antiSinkRibs) {
             const ribHalf = m.antiSinkRibT / 2;
             const zRibTop = -0.3;
-            const xWall = sx * (p.length / 2 - p.wall - 0.15);
-            const yWall = sy * (p.width / 2 - p.wall - 0.15);
-            if (sx !== 0) bot.addBoxSolid(bx + sx * (rBoss * 0.7), by - ribHalf, zBotFloorIn, xWall, by + ribHalf, zRibTop);
-            if (sy !== 0) bot.addBoxSolid(bx - ribHalf, by + sy * (rBoss * 0.7), zBotFloorIn, bx + ribHalf, yWall, zRibTop);
+            if (sx !== 0) {
+              const xMax = getInnerWallLimitAtCoord(Math.abs(by) + ribHalf, p.length / 2, p.width / 2, dRibBot);
+              if (xMax > Math.abs(bx) + rBoss * 0.7 + 0.25) {
+                bot.addBoxSolid(bx + sx * (rBoss * 0.7), by - ribHalf, zBotFloorIn, sx * xMax, by + ribHalf, zRibTop);
+              }
+            }
+            if (sy !== 0) {
+              const yMax = getInnerWallLimitAtCoord(Math.abs(bx) + ribHalf, p.width / 2, p.length / 2, dRibBot);
+              if (yMax > Math.abs(by) + rBoss * 0.7 + 0.25) {
+                bot.addBoxSolid(bx - ribHalf, by + sy * (rBoss * 0.7), zBotFloorIn, bx + ribHalf, sy * yMax, zRibTop);
+              }
+            }
           }
         }
       }
@@ -2004,7 +2069,7 @@
           return null;
         } : null;
 
-        return top.addRing(samplePerimeterLoop2D(p.length, p.width, p.cornerR, st.d, st.z, arcSegs, wallSamples, evalTopPort), st.edge);
+        return top.addRing(samplePerimeterLoop2D(p.length, p.width, cornerR, st.d, st.z, arcSegs, wallSamples, evalTopPort), st.edge);
       });
 
       for (let i = 0; i < topRings.length - 1; i++) top.bridgeRings(topRings[i], topRings[i + 1], true);
@@ -2016,6 +2081,7 @@
       if (bossSpecs.length === 0) {
         top.closeDiskFan(topRings[topRings.length - 1], [0, 0, zTopCeilingIn], true);
       } else {
+        const dRibTop = Math.max(p.wall - 0.05, dTopInnerWallCeiling - p.wall * 0.45);
         for (const b of bossSpecs) {
           const { bx, by, sx, sy, cellIdx } = b;
           const qCeilingPts = sampleCellLoop(dTopInnerWallCeiling, zTopCeilingIn, cellIdx);
@@ -2039,11 +2105,19 @@
           if (p.antiSinkRibs) {
             const ribHalf = m.antiSinkRibT / 2;
             const zRibBot = zGrooveCeiling + 0.2;
-            const xWall = sx * (p.length / 2 - p.wall - 0.15);
-            const yWall = sy * (p.width / 2 - p.wall - 0.15);
             if (zTopCeilingIn > zRibBot + 0.4) {
-              if (sx !== 0) top.addBoxSolid(bx + sx * (rBoss * 0.7), by - ribHalf, zRibBot, xWall, by + ribHalf, zTopCeilingIn);
-              if (sy !== 0) top.addBoxSolid(bx - ribHalf, by + sy * (rBoss * 0.7), zRibBot, bx + ribHalf, yWall, zTopCeilingIn);
+              if (sx !== 0) {
+                const xMax = getInnerWallLimitAtCoord(Math.abs(by) + ribHalf, p.length / 2, p.width / 2, dRibTop);
+                if (xMax > Math.abs(bx) + rBoss * 0.7 + 0.25) {
+                  top.addBoxSolid(bx + sx * (rBoss * 0.7), by - ribHalf, zRibBot, sx * xMax, by + ribHalf, zTopCeilingIn);
+                }
+              }
+              if (sy !== 0) {
+                const yMax = getInnerWallLimitAtCoord(Math.abs(bx) + ribHalf, p.width / 2, p.length / 2, dRibTop);
+                if (yMax > Math.abs(by) + rBoss * 0.7 + 0.25) {
+                  top.addBoxSolid(bx - ribHalf, by + sy * (rBoss * 0.7), zRibBot, bx + ribHalf, sy * yMax, zTopCeilingIn);
+                }
+              }
             }
           }
         }
@@ -4170,6 +4244,11 @@ if __name__ == "__main__":
         document.getElementById(rId).value = state[key];
         document.getElementById(nId).value = state[key];
       }
+      const cornerMaxSync = computeMaxFeasibleCornerR(state);
+      const cornerSliderSync = document.getElementById('param-corner-r');
+      cornerSliderSync.max = cornerMaxSync;
+      if (state.cornerR > cornerMaxSync) state.cornerR = cornerMaxSync;
+
       const singles = [
         ['cornerR', 'param-corner-r'], ['splitPct', 'param-split'],
         ['floor', 'param-floor'], ['extChamfer', 'param-ext-chamfer'],
@@ -4236,17 +4315,21 @@ if __name__ == "__main__":
         document.getElementById('lbl-auto-outer').textContent = `${state.length.toFixed(0)} × ${state.width.toFixed(0)} × ${state.height.toFixed(1)} mm`;
       }
 
-      const maxCorner = Math.floor(Math.min(state.length, state.width) / 2 - 2);
+      const maxCorner = computeMaxFeasibleCornerR(state);
+      const cornerEl = document.getElementById('param-corner-r');
+      cornerEl.max = maxCorner;
       if (state.cornerR > maxCorner) {
         state.cornerR = maxCorner;
-        document.getElementById('param-corner-r').value = state.cornerR;
       }
+      cornerEl.value = state.cornerR;
 
       currentCADModel = generateClamshellCAD(state);
       const m = currentCADModel.metrics;
       const rules = evaluateDFMRules(state, m);
 
-      document.getElementById('lbl-corner-r').textContent = `${state.cornerR.toFixed(1)} mm`;
+      const lblCorner = document.getElementById('lbl-corner-r');
+      lblCorner.textContent = state.cornerR >= maxCorner - 0.01 ? `${state.cornerR.toFixed(1)} mm (max)` : `${state.cornerR.toFixed(1)} mm`;
+      lblCorner.title = `Max feasible corner radius for current bosses & walls: ${maxCorner.toFixed(1)} mm`;
       document.getElementById('lbl-split').textContent = `${state.splitPct}%`;
       document.getElementById('lbl-floor').textContent = `${state.floor.toFixed(1)} mm`;
       document.getElementById('lbl-ext-chamfer').textContent = `${state.extChamfer.toFixed(1)} mm`;
